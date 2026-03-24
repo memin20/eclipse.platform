@@ -31,6 +31,9 @@ public abstract class LCS {
 
 	private int length;
 
+	/** Reusable buffer for findMostProgress to avoid allocations on timeout */
+	private int[][] maxProgressBuffer;
+
 	/**
 	 * Myers' algorithm for longest common subsequence. O((M + N)D) worst case
 	 * time, O(M + N + D^2) expected time, O(M + N) space
@@ -54,12 +57,18 @@ public abstract class LCS {
 		}
 
 		this.max_differences = (length1 + length2 + 1) / 2; // ceil((N+M)/2)
-		if (!isCappingDisabled() && (double) length1 * (double) length2 > TOO_LONG) {
+		boolean cappingDisabled = CompareSettings.getDefault().isCappingDisabled();
+		if (!cappingDisabled && (double) length1 * (double) length2 > TOO_LONG) {
 			// limit complexity to D^POW_LIMIT for long sequences
 			this.max_differences = (int) Math.pow(this.max_differences, POW_LIMIT - 1.0);
 		}
 
 		initializeLcs(length1);
+
+		int bufferSize = (length1 + length2 + 3) / 2;
+		if (this.maxProgressBuffer == null || this.maxProgressBuffer.length < bufferSize) {
+			this.maxProgressBuffer = new int[bufferSize][3];
+		}
 
 		subMonitor.beginTask(null, length1);
 
@@ -72,19 +81,21 @@ public abstract class LCS {
 		for (forwardBound = 0; forwardBound < max
 				&& isRangeEqual(forwardBound, forwardBound); forwardBound++) {
 			setLcs(forwardBound, forwardBound);
-			worked(subMonitor, 1);
 		}
+		worked(subMonitor, forwardBound);
 
 		int backBoundL1 = length1 - 1;
 		int backBoundL2 = length2 - 1;
+		int suffixCount = 0;
 
 		while (backBoundL1 >= forwardBound && backBoundL2 >= forwardBound
 				&& isRangeEqual(backBoundL1, backBoundL2)) {
 			setLcs(backBoundL1, backBoundL2);
 			backBoundL1--;
 			backBoundL2--;
-			worked(subMonitor, 1);
+			suffixCount++;
 		}
+		worked(subMonitor, suffixCount);
 
 		this.length = forwardBound
 				+ length1
@@ -92,12 +103,8 @@ public abstract class LCS {
 				- 1
 				+ lcs_rec(forwardBound, backBoundL1, forwardBound,
 						backBoundL2, new int[2][length1 + length2 + 1],
-						new int[3], subMonitor);
+						new int[3], subMonitor, this.maxProgressBuffer);
 
-	}
-
-	private boolean isCappingDisabled() {
-		return CompareSettings.getDefault().isCappingDisabled();
 	}
 
 	/**
@@ -124,14 +131,15 @@ public abstract class LCS {
 	private int lcs_rec(
 			int bottoml1, int topl1,
 			int bottoml2, int topl2,
-			int[][] V, int[] snake, SubMonitor subMonitor) {
+			int[][] V, int[] snake, SubMonitor subMonitor,
+			int[][] maxProgressBuffer) {
 
 		// check that both sequences are non-empty
 		if (bottoml1 > topl1 || bottoml2 > topl2) {
 			return 0;
 		}
 
-		int d = find_middle_snake(bottoml1, topl1, bottoml2, topl2, V, snake, subMonitor);
+		int d = find_middle_snake(bottoml1, topl1, bottoml2, topl2, V, snake, subMonitor, maxProgressBuffer);
 		// System.out.println(snake[0] + " " + snake[1] + " " + snake[2]);
 
 		// need to store these so we don't lose them when they're overwritten by
@@ -143,13 +151,13 @@ public abstract class LCS {
 		// the middle snake is part of the LCS, store it
 		for (int i = 0; i < len; i++) {
 			setLcs(startx + i, starty + i);
-			worked(subMonitor, 1);
 		}
+		worked(subMonitor, len);
 
 		if (d > 1) {
 			return len
-					+ lcs_rec(bottoml1, startx - 1, bottoml2, starty - 1, V, snake, subMonitor)
-					+ lcs_rec(startx + len, topl1, starty + len, topl2, V, snake, subMonitor);
+					+ lcs_rec(bottoml1, startx - 1, bottoml2, starty - 1, V, snake, subMonitor, maxProgressBuffer)
+					+ lcs_rec(startx + len, topl1, starty + len, topl2, V, snake, subMonitor, maxProgressBuffer);
 		} else if (d == 1) {
 			/*
 			 * In this case the sequences differ by exactly 1 line. We have
@@ -159,8 +167,8 @@ public abstract class LCS {
 			int max = Math.min(startx - bottoml1, starty - bottoml2);
 			for (int i = 0; i < max; i++) {
 				setLcs(bottoml1 + i, bottoml2 + i);
-				worked(subMonitor, 1);
 			}
+			worked(subMonitor, max);
 			return max + len;
 		}
 
@@ -199,7 +207,8 @@ public abstract class LCS {
 			int bottoml1, int topl1,
 			int bottoml2, int topl2,
 			int[][] V, int[] snake,
-			SubMonitor subMonitor) {
+			SubMonitor subMonitor,
+			int[][] maxProgressBuffer) {
 		int N = topl1 - bottoml1 + 1;
 		int M = topl2 - bottoml2 + 1;
 		// System.out.println("N: " + N + " M: " + M + " bottom: " + bottoml1 +
@@ -337,7 +346,7 @@ public abstract class LCS {
 		 * there.
 		 */
 
-		int[] most_progress = findMostProgress(M, N, limit, V);
+		int[] most_progress = findMostProgress(M, N, limit, V, maxProgressBuffer);
 
 		snake[0] = bottoml1 + most_progress[0];
 		snake[1] = bottoml2 + most_progress[1];
@@ -368,7 +377,7 @@ public abstract class LCS {
 	 *         in the diagonal with the most progress and result[2] is the
 	 *         amount of progress made in that diagonal
 	 */
-	private static int[] findMostProgress(int M, int N, int limit, int[][] V) {
+	private static int[] findMostProgress(int M, int N, int limit, int[][] V, int[][] max_progress) {
 		int delta = N - M;
 
 		int forward_start_diag;
@@ -389,8 +398,6 @@ public abstract class LCS {
 
 		int backward_end_diag = Math.min(M, limit);
 
-		int[][] max_progress = new int[Math.max(forward_end_diag
-				- forward_start_diag, backward_end_diag - backward_start_diag) / 2 + 1][3];
 		int num_progress = 0; // the 1st entry is current, it is initialized
 								// with 0s
 
